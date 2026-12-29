@@ -977,6 +977,48 @@ def test_fwd_empty_sequence(num_v_heads, dtype, state_v_first, use_h0, empty_fir
 
 
 @pytest.mark.gpu
+@pytest.mark.m890p
+@pytest.mark.parametrize("use_dht", [False, True], ids=["no_dht", "dht"])
+@pytest.mark.parametrize("use_h0", [False, True], ids=["no_h0", "h0"])
+@pytest.mark.parametrize("state_v_first", [False, True], ids=["kv", "vk"])
+def test_bwd_packed_state_arg_combinations(use_dht, use_h0, state_v_first):
+    bounds = [0, 500, 577]
+    q, k, v, g, beta, do, h0_ref, dht_ref, h0_qla, dht_qla, cu_seqlens, scale = make_inputs(
+        1, bounds[-1], 16, 32, True, bounds, True, state_v_first, dtype=torch.bfloat16,
+    )
+    if not use_h0:
+        h0_ref, h0_qla = None, None
+    if not use_dht:
+        dht_ref, dht_qla = None, None
+
+    (
+        g_ref, o_ref, A_ref, h_ref, s_ref,
+        g_qla, A_qla, o_qla, h_qla, s_qla,
+    ) = _run_fwd(
+        q, k, v, g, beta, scale, h0_ref, h0_qla, cu_seqlens,
+        state_v_first, auto_cp=False, output_h=False,
+    )
+    (
+        dq_ref, dk_ref, dv_ref, db_ref, dg_ref, dh0_ref,
+        dq_qla, dk_qla, dv_qla, db_qla, dg_qla, dh0_qla,
+    ) = _run_bwd(
+        q, k, v, g_ref, g_qla, beta, A_ref, A_qla, do,
+        h0_ref, h0_qla, dht_ref, dht_qla, cu_seqlens, scale,
+        state_v_first, auto_cp=False,
+    )
+
+    assert (dh0_qla is None) == (not use_h0)
+    assert_relative(dq_qla, dq_ref, "dq_qla")
+    assert_relative(dk_qla, dk_ref, "dk_qla")
+    assert_relative(dv_qla, dv_ref, "dv_qla")
+    assert_relative(db_qla, db_ref, "db_qla")
+    assert_relative(dg_qla, dg_ref, "dg_qla")
+    if use_h0:
+        dh0_qla_cmp = dh0_qla.transpose(-1, -2) if state_v_first else dh0_qla
+        assert_relative(dh0_qla_cmp, dh0_ref, "dh0_qla")
+
+
+@pytest.mark.gpu
 @pytest.mark.slow
 @pytest.mark.parametrize("dtype", DATA_DTYPES, ids=DATA_DTYPE_IDS)
 def test_warmup_smoke(dtype):

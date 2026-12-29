@@ -57,6 +57,7 @@ def tilelang_fused_chunk_gdr_bwd(
     enable_aiu=False,
     store_dh0=True,
 ):
+    assert enable_aiu, "PPU fused_bwd intrinsic path requires AIU copy (arch >= ppu0015)"
     batch_size = T.dynamic("batch_size")
     num_tokens = T.dynamic("num_tokens")
     num_chunks = T.dynamic("num_chunks")
@@ -88,16 +89,85 @@ def tilelang_fused_chunk_gdr_bwd(
             if state_v_first
             else (batch_size, num_chunks, H, DK, DV)
         )
-    h0_shape = (
-        (batch_size, H, DV, DK)
-        if state_v_first
-        else (batch_size, H, DK, DV)
-    )
-    ht_shape = (
-        (batch_size, H, DV, DK)
-        if state_v_first
-        else (batch_size, H, DK, DV)
-    )
+    state_tail = (H, DV, DK) if state_v_first else (H, DK, DV)
+    # Unused JIT state arguments carry 0-row shapes so no full-size dummy storage is allocated.
+    ht_shape = (0, *state_tail) if not use_dht else (batch_size, *state_tail)
+    # When store_dh0 is False the wrapper passes dht into the dh0 argument slot.
+    h0_shape = (batch_size, *state_tail) if store_dh0 else ht_shape
+
+    @T.macro
+    def reduce_beta_columns(products, scratch, sums):
+        # Match the original FP32 tree: pairs of rows in a lane, then
+        # warp offsets 2 and 1, then the eight lanes in each column.
+        pairs = T.alloc_fragment((4, 8, block_S), dtype=accum_dtype)
+        partial = T.alloc_fragment((8, block_S), dtype=accum_dtype)
+        T.annotate_layout({
+            partial: T.Fragment(
+                (8, block_S),
+                forward_thread_fn=lambda i, j: (j // 4) * 32 + i * 4 + j % 4,
+                forward_index_fn=lambda i, j: 0,
+            ),
+        })
+        T.reduce_sum(
+            T.reshape(products, (4, 2, 8, block_S)), pairs, dim=1, clear=True
+        )
+
+        # Swizzle four-column groups to spread the warp exchange across banks.
+        stage = T.view(scratch, (block_S, block_S), accum_dtype)
+        for w, i, j in T.Parallel(4, 8, block_S):
+            stage[w * 8 + i, j ^ (i * 4)] = pairs[w, i, j]
+        T.sync_threads()
+        for i, j in T.Parallel(8, block_S):
+            col = j ^ (i * 4)
+            partial[i, j] = (
+                (stage[i, col] + stage[i + 16, col])
+                + (stage[i + 8, col] + stage[i + 24, col])
+            )
+        T.reduce_sum(partial, sums, dim=0, clear=True)
+
+    @T.macro
+    def reduce_rows(products, scratch, sums, width: int, clear: bool):
+        # Match the MMA fragment's local accumulation order. Four warps
+        # contribute four lanes each to every row.
+        values = T.alloc_fragment((block_S, 4, 4, width // 16), dtype=accum_dtype)
+        lanes = T.alloc_fragment((block_S, 4, 4), dtype=accum_dtype)
+        pairs = T.alloc_fragment((block_S, 8), dtype=accum_dtype)
+        T.annotate_layout({
+            pairs: T.Fragment(
+                (block_S, 8),
+                forward_thread_fn=lambda i, j: i * 8 + j,
+                forward_index_fn=lambda i, j: 0,
+            ),
+        })
+        for i, j in T.Parallel(block_S, width):
+            warp = j // (width // 4)
+            lane = (j % 8) // 2
+            index = (j % 2) * (width // 32) + (j % (width // 4)) // 8
+            values[i, warp, lane, index] = products[i, j]
+        T.reduce_sum(values, lanes, dim=3, clear=True)
+
+        # Pair opposite warps first. The eight-lane butterfly then
+        # combines adjacent warps before reducing the lanes.
+        stage = T.view(scratch, (block_S, block_S), accum_dtype)
+        for i, w, lane_id in T.Parallel(block_S, 4, 4):
+            stage[i, 4 * w + lane_id] = lanes[i, w, lane_id]
+        T.sync_threads()
+        for i, j in T.Parallel(block_S, 8):
+            pairs[i, j] = stage[i, j] + stage[i, j + 8]
+        T.reduce_sum(pairs, sums, dim=1, clear=clear)
+
+    @T.macro
+    def subtract_transpose(values, scratch):
+        # The column reduction has retired. Reuse its tile for full FP32 words.
+        stage = T.view(scratch, (block_S, block_S), accum_dtype)
+        T.sync_threads()
+        for r, c in T.Parallel(block_S, block_S):
+            stage[r, c ^ ((r % 8) * 4)] = values[r, c]
+        T.sync_threads()
+        for r, c in T.Parallel(block_S, block_S):
+            values[r, c] -= stage[c, r ^ ((c % 8) * 4)]
+        # The next row reduction reuses the same storage.
+        T.sync_threads()
 
     @T.prim_func
     def tilelang_fused_chunk_gdr_bwd_kernel(
@@ -229,89 +299,85 @@ def tilelang_fused_chunk_gdr_bwd(
                 }
             )
 
-            # Prefetch the last chunk of data
-            #
-            # async_copy optimization: h_shared uses cp.async; the remaining
-            # q/k/v/a/do prefetches are overlapped with h's cp.async.
-            # g_shared cannot use cp.async (OOB uses clamp, not zero-fill).
-            # b_shared OOB is zero-fill, compatible with cp.async.
-            if state_v_first:
-                T.async_copy(
-                    h[batch_idx, chunk_start_idx + num_iters - 1, bh, 0:DV, 0:DK],
-                    h_shared,
-                )
-            else:
-                T.async_copy(
-                    h[batch_idx, chunk_start_idx + num_iters - 1, bh, 0:DK, 0:DV],
-                    h_shared,
-                )
-            for j_s, j_k in T.Parallel(block_S, DK):
-                if seq_start_idx + (num_iters - 1) * block_S + j_s < seq_end_idx:
-                    q_shared[j_s, j_k] = q[
-                        batch_idx,
-                        seq_start_idx + (num_iters - 1) * block_S + j_s,
-                        bhg,
-                        j_k,
-                    ]
+            # An empty segment has no last tile. Keep dht -> dh0 and the
+            # padding stores outside this guard so they also run for empty segments.
+            if num_iters > 0:
+                if state_v_first:
+                    T.async_copy(
+                        h[batch_idx, chunk_start_idx + num_iters - 1, bh, 0:DV, 0:DK],
+                        h_shared,
+                    )
                 else:
-                    q_shared[j_s, j_k] = 0
-            for j_s, j_k in T.Parallel(block_S, DK):
-                if seq_start_idx + (num_iters - 1) * block_S + j_s < seq_end_idx:
-                    k_shared[j_s, j_k] = k[
-                        batch_idx,
-                        seq_start_idx + (num_iters - 1) * block_S + j_s,
-                        bhg,
-                        j_k,
-                    ]
-                else:
-                    k_shared[j_s, j_k] = 0
-            for j_s, j_v in T.Parallel(block_S, DV):
-                if seq_start_idx + (num_iters - 1) * block_S + j_s < seq_end_idx:
-                    v_shared[j_s, j_v] = v[
-                        batch_idx,
-                        seq_start_idx + (num_iters - 1) * block_S + j_s,
-                        bh,
-                        j_v,
-                    ]
-                else:
-                    v_shared[j_s, j_v] = 0
-            for j_s, j_t in T.Parallel(block_S, block_S):
-                if seq_start_idx + (num_iters - 1) * block_S + j_s < seq_end_idx:
-                    a_shared[j_s, j_t] = a[
-                        batch_idx,
-                        seq_start_idx + (num_iters - 1) * block_S + j_s,
-                        bh,
-                        j_t,
-                    ]
-                else:
-                    a_shared[j_s, j_t] = 0
-            for j_s, j_v in T.Parallel(block_S, DV):
-                if seq_start_idx + (num_iters - 1) * block_S + j_s < seq_end_idx:
-                    do_shared[j_s, j_v] = dout[
-                        batch_idx,
-                        seq_start_idx + (num_iters - 1) * block_S + j_s,
-                        bh,
-                        j_v,
-                    ]
-                else:
-                    do_shared[j_s, j_v] = 0
-            for j_s in T.Parallel(block_S):
-                if seq_start_idx + (num_iters - 1) * block_S + j_s < seq_end_idx:
-                    g_shared[j_s] = g[
-                        batch_idx, seq_start_idx + (num_iters - 1) * block_S + j_s, bh
-                    ]
-                else:
-                    g_shared[j_s] = g[batch_idx, seq_end_idx - 1, bh]
-            for j_s in T.Parallel(block_S):
-                if seq_start_idx + (num_iters - 1) * block_S + j_s < seq_end_idx:
-                    b_shared[j_s] = b[
-                        batch_idx, seq_start_idx + (num_iters - 1) * block_S + j_s, bh
-                    ]
-                else:
-                    b_shared[j_s] = 0
+                    T.async_copy(
+                        h[batch_idx, chunk_start_idx + num_iters - 1, bh, 0:DK, 0:DV],
+                        h_shared,
+                    )
+                for j_s, j_k in T.Parallel(block_S, DK):
+                    if seq_start_idx + (num_iters - 1) * block_S + j_s < seq_end_idx:
+                        q_shared[j_s, j_k] = q[
+                            batch_idx,
+                            seq_start_idx + (num_iters - 1) * block_S + j_s,
+                            bhg,
+                            j_k,
+                        ]
+                    else:
+                        q_shared[j_s, j_k] = 0
+                for j_s, j_k in T.Parallel(block_S, DK):
+                    if seq_start_idx + (num_iters - 1) * block_S + j_s < seq_end_idx:
+                        k_shared[j_s, j_k] = k[
+                            batch_idx,
+                            seq_start_idx + (num_iters - 1) * block_S + j_s,
+                            bhg,
+                            j_k,
+                        ]
+                    else:
+                        k_shared[j_s, j_k] = 0
+                for j_s, j_v in T.Parallel(block_S, DV):
+                    if seq_start_idx + (num_iters - 1) * block_S + j_s < seq_end_idx:
+                        v_shared[j_s, j_v] = v[
+                            batch_idx,
+                            seq_start_idx + (num_iters - 1) * block_S + j_s,
+                            bh,
+                            j_v,
+                        ]
+                    else:
+                        v_shared[j_s, j_v] = 0
+                for j_s, j_t in T.Parallel(block_S, block_S):
+                    if seq_start_idx + (num_iters - 1) * block_S + j_s < seq_end_idx:
+                        a_shared[j_s, j_t] = a[
+                            batch_idx,
+                            seq_start_idx + (num_iters - 1) * block_S + j_s,
+                            bh,
+                            j_t,
+                        ]
+                    else:
+                        a_shared[j_s, j_t] = 0
+                for j_s, j_v in T.Parallel(block_S, DV):
+                    if seq_start_idx + (num_iters - 1) * block_S + j_s < seq_end_idx:
+                        do_shared[j_s, j_v] = dout[
+                            batch_idx,
+                            seq_start_idx + (num_iters - 1) * block_S + j_s,
+                            bh,
+                            j_v,
+                        ]
+                    else:
+                        do_shared[j_s, j_v] = 0
+                for j_s in T.Parallel(block_S):
+                    if seq_start_idx + (num_iters - 1) * block_S + j_s < seq_end_idx:
+                        g_shared[j_s] = g[
+                            batch_idx, seq_start_idx + (num_iters - 1) * block_S + j_s, bh
+                        ]
+                    else:
+                        g_shared[j_s] = g[batch_idx, seq_end_idx - 1, bh]
+                for j_s in T.Parallel(block_S):
+                    if seq_start_idx + (num_iters - 1) * block_S + j_s < seq_end_idx:
+                        b_shared[j_s] = b[
+                            batch_idx, seq_start_idx + (num_iters - 1) * block_S + j_s, bh
+                        ]
+                    else:
+                        b_shared[j_s] = 0
 
-            # Wait for h_shared cp.async to complete
-            T.ptx_wait_group(0)
+                T.ptx_wait_group(0)
 
             if use_dht:
                 if state_v_first:
@@ -320,7 +386,6 @@ def tilelang_fused_chunk_gdr_bwd(
                     T.copy(dht[bb, bh, 0:DK, 0:DV], dh_fragment)
             else:
                 T.clear(dh_fragment)
-            T.copy(dh_fragment, tmp_shared_4_1)
             # No zero-init needed for tmp_shared_2_3 (dVg) and tmp_shared_2_1 (dV'):
             # each iteration always writes before read (dOg is written first;
             # dV' is written first), so the initial value is never used.
@@ -340,8 +405,9 @@ def tilelang_fused_chunk_gdr_bwd(
 
                     T.ptx_wait_group(0)
 
-                # Zero-init dg accumulator; also acts as an implicit
-                # __syncthreads so all shared loads above are visible.
+                # Publish the asynchronous loads and retire the previous
+                # chunk's dg/db readers before reusing their storage.
+                T.sync_threads()
                 T.clear(dg_shared)
 
                 for j_s in T.Parallel(block_S):
@@ -355,6 +421,7 @@ def tilelang_fused_chunk_gdr_bwd(
                 # pre-update dstate.
                 T.copy(dh_fragment, tmp_shared_4_1)
 
+                T.sync_threads()
                 # 01, 02, 03
                 g_last_local_3[0] = g_exp_shared[block_S - 1]
                 # dS0 = g_last * dSt
@@ -386,6 +453,8 @@ def tilelang_fused_chunk_gdr_bwd(
                 )
                 dg_shared[block_S - 1] += dg_last_local_3[0]
 
+                # The scalar reduction may share storage with dOg.
+                T.sync_threads()
                 # 13
                 # dOg = s * g * dO
                 for j_s, j_v in T.Parallel(block_S, DV):
@@ -393,6 +462,7 @@ def tilelang_fused_chunk_gdr_bwd(
                         scale * do_shared[j_s, j_v] * g_exp_shared[j_s]
                     )
 
+                T.sync_threads()
                 # 14
                 # dS0 += Q^T @ dOg
                 if state_v_first:
@@ -435,7 +505,7 @@ def tilelang_fused_chunk_gdr_bwd(
                 # 01
                 # G = Lower(diag(g) @ I @ diag(1/g)), Pg = s * P * G
                 # Merged 4 T.Parallel into 1 to eliminate 3 implicit syncs.
-                # mask_fragment is still needed later (steps 02, 07, 11, 14).
+                # Keep the gate mask until the score gradient is scaled.
                 for j_s, j_t in T.Parallel(block_S, block_S):
                         g_mask = T.exp2((g_shared[j_s] - g_shared[j_t]) * 1.442695)
                         if j_s >= j_t:
@@ -446,7 +516,6 @@ def tilelang_fused_chunk_gdr_bwd(
                             p_fragment[j_s, j_t] = 0
                 # S1[1] Pg
                 T.copy(p_fragment, tmp_shared_1_1)
-                # 03 (MOVED BEFORE dV'): U = K @ S0
                 if state_v_first:
                     T.gemm(
                         k_shared,
@@ -458,8 +527,10 @@ def tilelang_fused_chunk_gdr_bwd(
                 else:
                     T.gemm(k_shared, h_shared, u_fragment, clear_accum=True)
 
+                # Retire the dOg readers before writing W into the same tile.
+                T.sync_threads()
                 # 04
-                # S2[3] U — saved to tmp_shared_2_2 (free until L723)
+                # S2[3] U
                 T.copy(u_fragment, tmp_shared_2_2)
                 # W = V - g * U  — merged 2 T.Parallel into 1
                 for j_s, j_v in T.Parallel(block_S, DV):
@@ -471,7 +542,6 @@ def tilelang_fused_chunk_gdr_bwd(
                 T.copy(u_fragment, tmp_shared_2_3)
                 # dV' computation. Must be computed before the Ag^T @ dV'
                 # GEMM below so it reads the current chunk's dV'.
-                # 01: dV' = K @ dSt
                 if state_v_first:
                     T.gemm(
                         k_shared,
@@ -506,6 +576,7 @@ def tilelang_fused_chunk_gdr_bwd(
                     tmp_shared_1_2[j_s, j_t] = (
                         a_shared[j_s, j_t] * b_shared[j_t] * mask_fragment[j_s, j_t]
                     )
+                T.sync_threads()
                 # dV = Ag^T @ dV'
                 # tmp_shared_1_2 holds Ag, tmp_shared_2_1 holds dV'.
                 # Computing dV here eliminates the need for ag_fragment/dvp_fragment
@@ -531,12 +602,14 @@ def tilelang_fused_chunk_gdr_bwd(
                     clear_accum=True,
                 )
                 # V' = Ag @ W
+                T.sync_threads()
                 T.gemm(
                     tmp_shared_1_2, tmp_shared_2_3, u_fragment, clear_accum=True
                 )
                 # S2[1] V'
                 T.copy(u_fragment, tmp_shared_2_1)
 
+                T.sync_threads()
                 # 06
                 # dPg = dO @ V'^T
                 T.gemm(
@@ -561,9 +634,9 @@ def tilelang_fused_chunk_gdr_bwd(
                     dp_fragment[j_s, j_t] *= mask_fragment[j_s, j_t] * scale
                 # S1[1] dP
                 T.copy(dp_fragment, tmp_shared_1_1)
-                # dp_fragment is dead now: it carries the deferred rowsum
-                for j_s, j_t in T.Parallel(block_S, block_S):
-                    dp_fragment[j_s, j_t] = p_fragment[j_s, j_t]
+                if not is_varlen:
+                    for j_s, j_t in T.Parallel(block_S, block_S):
+                        dp_fragment[j_s, j_t] = p_fragment[j_s, j_t]
 
                 # 08
                 # dQ = dO @ S0^T
@@ -583,6 +656,7 @@ def tilelang_fused_chunk_gdr_bwd(
                         clear_accum=True,
                     )
 
+                T.sync_threads()
                 if chunk_idx > 0:
                     if enable_aiu:
                         T.copy(dout[batch_idx, left - block_S:left, bh, 0:DV], do_shared)
@@ -599,8 +673,9 @@ def tilelang_fused_chunk_gdr_bwd(
                 # dg += sum(Q * dQ)
                 for j_s, j_k in T.Parallel(block_S, DK):
                     dv_fragment[j_s, j_k] *= dq_fragment[j_s, j_k]
-                # first contributor to dg_fragment_2 now (p rowsum deferred): init
-                T.reduce_sum(dv_fragment, dg_fragment_2, dim=1, clear=True)
+                # Reuse W storage for the reductions until dVg is produced.
+                reduce_rows(dv_fragment, tmp_shared_2_3, dg_fragment_2, DK, True)
+                T.sync_threads()
 
                 # 10
                 # dQ += dP @ K — use k_shared directly (same swizzled layout
@@ -611,68 +686,82 @@ def tilelang_fused_chunk_gdr_bwd(
                 # dq is stored directly from dq_fragment to global memory.
 
                 # 11, 12
-                # dAb * Ar
-                T.copy(a_shared, a_fragment)
-                for j_s, j_t in T.Parallel(block_S, block_S):
-                    a_fragment[j_s, j_t] *= da_fragment[j_s, j_t]
-                # db = sum((dAb * Ar)^T) = colsum(dAb*Ar). a_fragment holds
-                # dAb*Ar right now, so reduce dim=0 directly here instead of
-                # staging to tmp_shared_2_3 and reading it back transposed
-                # later — removes one shared write, one transposed read and
-                # their syncs (the transpose-via-shared round-trip). The dim=0
-                # result has a different fragment layout than the dim=1 At
-                # contribution below, so it is kept in its own fragment and the
-                # two are combined in db_shared (shared unifies the layouts).
-                # dim=0 lowers to AllReduce<128,32> (reducing_threads < block 512);
-                # batch is safe only with the blockDim.x ping-pong reduce template.
-                T.reduce_sum(a_fragment, db_col_fragment, dim=0, clear=True)
-                # dAb * Ab [ = G * dAg * Ab ]
-                for j_s, j_t in T.Parallel(block_S, block_S):
-                    a_fragment[j_s, j_t] *= b_shared[j_t]
-                # dg += sum((dAb * Ab + dPg * P) - (dAb * Ab + dPg * P)^T), one rowsum.
-                # Transposing fp32 through bf16 shared rounds the mantissa and can
-                # wipe out the antisymmetric difference (gradient vanishing), so
-                # bit-transpose the hi/lo uint16 halves of each fp32 instead.
-                for j_s, j_t in T.Parallel(block_S, block_S):
-                    a_fragment[j_s, j_t] += dp_fragment[j_s, j_t]
-                for j_s, j_t in T.Parallel(block_S, block_S):
-                    x = T.reinterpret(a_fragment[j_s, j_t], dtype="uint32")
-                    lo_fragment[j_s, j_t] = x & 0xFFFF
-                    hi_fragment[j_s, j_t] = x >> 16
-                for j_s, j_t in T.Parallel(block_S, block_S // 2):
-                    for j_t_vec in T.vectorized(2):
-                        tmp_shared_1_2[j_s, j_t * 2 + j_t_vec] = T.reinterpret(
-                            hi_fragment[j_s, j_t * 2 + j_t_vec],
-                            dtype=qkva_dtype,
+                if is_varlen:
+                    # Reuse the accumulator after dP has been stored.
+                    # dAb * Ar
+                    T.copy(a_shared, dp_fragment)
+                    for j_s, j_t in T.Parallel(block_S, block_S):
+                        dp_fragment[j_s, j_t] *= da_fragment[j_s, j_t]
+                    # Stage the column sum early. The row sum uses different lanes
+                    # and reads db_shared after the transpose barriers below.
+                    reduce_beta_columns(dp_fragment, tmp_shared_2_3, db_col_fragment)
+                    T.copy(db_col_fragment, db_shared)
+                    # dAb * Ab [ = G * dAg * Ab ]
+                    for j_s, j_t in T.Parallel(block_S, block_S):
+                        dp_fragment[j_s, j_t] *= b_shared[j_t]
+                    # dg += sum((dAb * Ab + dPg * P) - (dAb * Ab + dPg * P)^T), one rowsum.
+                    # Preserve every bit when moving the transposed contribution.
+                    for j_s, j_t in T.Parallel(block_S, block_S):
+                        dp_fragment[j_s, j_t] += p_fragment[j_s, j_t]
+                    subtract_transpose(dp_fragment, tmp_shared_2_3)
+                    reduce_rows(dp_fragment, tmp_shared_2_3, dg_fragment_2, block_S, False)
+                else:
+                    # dAb * Ar
+                    T.copy(a_shared, a_fragment)
+                    for j_s, j_t in T.Parallel(block_S, block_S):
+                        a_fragment[j_s, j_t] *= da_fragment[j_s, j_t]
+                    # Stage the column sum early. The row sum uses different lanes
+                    # and reads db_shared after the transpose barriers below.
+                    reduce_beta_columns(a_fragment, tmp_shared_2_3, db_col_fragment)
+                    T.copy(db_col_fragment, db_shared)
+                    # dAb * Ab [ = G * dAg * Ab ]
+                    for j_s, j_t in T.Parallel(block_S, block_S):
+                        a_fragment[j_s, j_t] *= b_shared[j_t]
+                    # dg += sum((dAb * Ab + dPg * P) - (dAb * Ab + dPg * P)^T), one rowsum.
+                    # Preserve every bit when moving the transposed contribution.
+                    for j_s, j_t in T.Parallel(block_S, block_S):
+                        a_fragment[j_s, j_t] += dp_fragment[j_s, j_t]
+                    for j_s, j_t in T.Parallel(block_S, block_S):
+                        x = T.reinterpret(a_fragment[j_s, j_t], dtype="uint32")
+                        lo_fragment[j_s, j_t] = x & 0xFFFF
+                        hi_fragment[j_s, j_t] = x >> 16
+                    for j_s, j_t in T.Parallel(block_S, block_S // 2):
+                        for j_t_vec in T.vectorized(2):
+                            tmp_shared_1_2[j_s, j_t * 2 + j_t_vec] = T.reinterpret(
+                                hi_fragment[j_s, j_t * 2 + j_t_vec],
+                                dtype=qkva_dtype,
+                            )
+                    T.sync_threads()
+                    for j_s, j_t in T.Parallel(block_S, block_S // 2):
+                        for j_t_vec in T.vectorized(2):
+                            hi_fragment[j_s, j_t * 2 + j_t_vec] = T.reinterpret(
+                                tmp_shared_1_2[j_t * 2 + j_t_vec, j_s],
+                                dtype="uint16",
+                            )
+                    T.sync_threads()
+                    for j_s, j_t in T.Parallel(block_S, block_S // 2):
+                        for j_t_vec in T.vectorized(2):
+                            tmp_shared_1_2[j_s, j_t * 2 + j_t_vec] = T.reinterpret(
+                                lo_fragment[j_s, j_t * 2 + j_t_vec],
+                                dtype=qkva_dtype,
+                            )
+                    T.sync_threads()
+                    for j_s, j_t in T.Parallel(block_S, block_S // 2):
+                        for j_t_vec in T.vectorized(2):
+                            lo_fragment[j_s, j_t * 2 + j_t_vec] = T.reinterpret(
+                                tmp_shared_1_2[j_t * 2 + j_t_vec, j_s],
+                                dtype="uint16",
+                            )
+                    for j_s, j_t in T.Parallel(block_S, block_S):
+                        uint32_fragment[j_s, j_t] = (hi_fragment[j_s, j_t] << 16) + \
+                            lo_fragment[j_s, j_t]
+                        p_fragment[j_s, j_t] = T.reinterpret(
+                            uint32_fragment[j_s, j_t],
+                            dtype=accum_dtype,
                         )
-                for j_s, j_t in T.Parallel(block_S, block_S // 2):
-                    for j_t_vec in T.vectorized(2):
-                        hi_fragment[j_s, j_t * 2 + j_t_vec] = T.reinterpret(
-                            tmp_shared_1_2[j_t * 2 + j_t_vec, j_s],
-                            dtype="uint16",
-                        )
-                for j_s, j_t in T.Parallel(block_S, block_S // 2):
-                    for j_t_vec in T.vectorized(2):
-                        tmp_shared_1_2[j_s, j_t * 2 + j_t_vec] = T.reinterpret(
-                            lo_fragment[j_s, j_t * 2 + j_t_vec],
-                            dtype=qkva_dtype,
-                        )
-                for j_s, j_t in T.Parallel(block_S, block_S // 2):
-                    for j_t_vec in T.vectorized(2):
-                        lo_fragment[j_s, j_t * 2 + j_t_vec] = T.reinterpret(
-                            tmp_shared_1_2[j_t * 2 + j_t_vec, j_s],
-                            dtype="uint16",
-                        )
-                for j_s, j_t in T.Parallel(block_S, block_S):
-                    uint32_fragment[j_s, j_t] = (hi_fragment[j_s, j_t] << 16) + \
-                        lo_fragment[j_s, j_t]
-                    p_fragment[j_s, j_t] = T.reinterpret(
-                        uint32_fragment[j_s, j_t],
-                        dtype=accum_dtype,
-                    )
-                for j_s, j_t in T.Parallel(block_S, block_S):
-                    a_fragment[j_s, j_t] -= p_fragment[j_s, j_t]
-                T.reduce_sum(a_fragment, dg_fragment_2, dim=1, clear=False)
+                    for j_s, j_t in T.Parallel(block_S, block_S):
+                        a_fragment[j_s, j_t] -= p_fragment[j_s, j_t]
+                    reduce_rows(a_fragment, tmp_shared_2_3, dg_fragment_2, block_S, False)
                 # Sg[S] dg
                 for j_s in T.Parallel(block_S):
                     dg_shared[j_s] += dg_fragment_2[j_s]
@@ -680,8 +769,10 @@ def tilelang_fused_chunk_gdr_bwd(
                 for j_s, j_t in T.Parallel(block_S, block_S):
                     da_fragment[j_s, j_t] *= b_shared[j_t]
                 # S1[2] dAr
+                T.sync_threads()
                 T.copy(da_fragment, tmp_shared_1_2)
 
+                T.sync_threads()
                 # 13
                 # dA = -Ar^T @ dAr @ Ar^T
                 T.gemm(
@@ -691,7 +782,9 @@ def tilelang_fused_chunk_gdr_bwd(
                     transpose_A=True,
                     clear_accum=True,
                 )
+                T.sync_threads()
                 T.copy(da_fragment, tmp_shared_1_2)
+                T.sync_threads()
                 T.gemm(
                     tmp_shared_1_2,
                     a_shared,
@@ -699,6 +792,7 @@ def tilelang_fused_chunk_gdr_bwd(
                     transpose_B=True,
                     clear_accum=True,
                 )
+                T.sync_threads()
                 # a_shared last read done.
                 if chunk_idx > 0:
                     if enable_aiu:
@@ -727,20 +821,18 @@ def tilelang_fused_chunk_gdr_bwd(
                             da_fragment[j_s, j_t] = 0
                             a_fragment[j_s, j_t] = 0
                 T.reduce_sum(a_fragment, db_fragment, dim=1, clear=True)
-                # db = At-rowsum part (dim=1) + colsum(dAb*Ar) part (dim=0).
-                # The two live in differently-laid-out fragments; combine them
-                # through db_shared, which unifies the layout by logical index.
-                T.copy(db_fragment, db_shared)
                 for j_s in T.Parallel(block_S):
-                    db_shared[j_s] += db_col_fragment[j_s]
+                    db_shared[j_s] = db_fragment[j_s] + db_shared[j_s]
                 # dAt = b * dA
                 for j_s, j_t in T.Parallel(block_S, block_S):
                     da_fragment[j_s, j_t] *= b_shared[j_s]
                 # dAs = dAt + dAt^T
                 T.copy(da_fragment, tmp_shared_1_2)
+                T.sync_threads()
                 for j_s, j_t in T.Parallel(block_S, block_S):
                     da_fragment[j_s, j_t] += tmp_shared_1_2[j_t, j_s]
                 # S1[1] dAs
+                T.sync_threads()
                 T.copy(da_fragment, tmp_shared_1_2)
 
                 # dV already computed earlier (v_shared holds dV;
@@ -766,6 +858,7 @@ def tilelang_fused_chunk_gdr_bwd(
                 T.reduce_sum(dv_fragment, dg_fragment_1, dim=1, clear=True)
                 for j_s in T.Parallel(block_S):
                     dg_shared[j_s] += dg_fragment_1[j_s]
+                T.sync_threads()
                 # dVg already in tmp_shared_2_3 (saved above) for dS0 += K^T @ dVg
 
                 # dS0 += K^T @ dVg (uses current-chunk K and dVg; computed
@@ -825,6 +918,7 @@ def tilelang_fused_chunk_gdr_bwd(
                 # dg_last += sum(K * dK)
                 T.reduce_sum(dg_fragment_1, dg_last_local_1, dim=0, clear=True)
                 # Sg[S] dg
+                T.sync_threads()
                 dg_shared[block_S - 1] -= dg_last_local_1[0]
                 # Save dq to tmp_shared_2_2 (free after step 08) to release
                 # dq_fragment (32 regs) until STORE. f32→bf16→f32 round-trip
@@ -849,6 +943,7 @@ def tilelang_fused_chunk_gdr_bwd(
                         clear_accum=False,
                     )
 
+                T.sync_threads()
                 # Prefetch h_shared for NEXT iteration (overlaps with steps 12/15 + STORE)
                 # h_shared is dead after step09 — safe to overwrite.
                 # chunk_idx-1 is the next chunk (reverse iteration order).
@@ -886,6 +981,7 @@ def tilelang_fused_chunk_gdr_bwd(
                     clear_accum=False,
                 )
 
+                T.sync_threads()
                 # q_shared last read done.
                 if chunk_idx > 0:
                     if enable_aiu:
@@ -898,6 +994,7 @@ def tilelang_fused_chunk_gdr_bwd(
                 T.gemm(
                     tmp_shared_1_2, k_shared, dk_fragment, clear_accum=False
                 )
+                T.sync_threads()
                 # k_shared last read done.
                 if chunk_idx > 0:
                     if enable_aiu:
@@ -905,16 +1002,13 @@ def tilelang_fused_chunk_gdr_bwd(
                     else:
                         T.async_copy(k[batch_idx, left - block_S:left, bhg, 0:DK], k_shared)
 
-                # Store results.
                 # The h_shared prefetch cp.async runs concurrently with these
                 # stores but targets a different smem region — no conflict.
                 # Store dq. Common path stores from tmp_shared_2_2 (already
                 # holds the bf16 dq) so the global store is vectorized
                 # (STG.128) instead of scalar per-element from the fragment.
                 if i_s == 0:
-                    # Boundary chunk only: reload dq into the fragment for the
-                    # masked scalar store (common path uses tmp_shared_2_2
-                    # directly, so the reload is skipped for 255/256 chunks).
+                    # Reload only for a masked store.
                     T.copy(tmp_shared_2_2, dq_fragment)
                     for j_s, j_k in T.Parallel(block_S, DK):
                         if left + j_s < seq_end_idx:
@@ -933,6 +1027,7 @@ def tilelang_fused_chunk_gdr_bwd(
                             ]
                 else:
                     T.copy(v_shared, dv[batch_idx, left:right, bh, 0:DV])
+                T.sync_threads()
                 # v_shared last read done.
                 if chunk_idx > 0:
                     if enable_aiu:
@@ -951,6 +1046,7 @@ def tilelang_fused_chunk_gdr_bwd(
                             ]
                 else:
                     T.copy(dk_fragment, tmp_shared_2_1)
+                    T.sync_threads()
                     T.copy(tmp_shared_2_1, dk[batch_idx, left:right, bh, 0:DK])
 
                 # Store dg from dg_shared
@@ -998,11 +1094,13 @@ def tilelang_fused_chunk_gdr_bwd(
                                 dg[0, seq_end_idx + i_p * block_S + j_s, bh] = 0
                                 db[0, seq_end_idx + i_p * block_S + j_s, bh] = 0
 
-    if enable_aiu:
-        return tilelang_fused_chunk_gdr_bwd_kernel.with_attr(
-            "tilelang_pass_configs", {"tl.disable_aiu_lower": False}
-        )
-    return tilelang_fused_chunk_gdr_bwd_kernel
+    return tilelang_fused_chunk_gdr_bwd_kernel.with_attr(
+        "tilelang_pass_configs",
+        {
+            "tl.disable_aiu_lower": False,
+            "tl.disable_thread_storage_sync": True,
+        },
+    )
 
 def fused_gdr_bwd(
     q: torch.Tensor,
@@ -1041,19 +1139,21 @@ def fused_gdr_bwd(
 
     use_dht = dht is not None
     if dht is None:
-        dht = torch.empty(
-            (real_batch_size, H, V, K)
-            if state_v_first
-            else (real_batch_size, H, K, V),
-            dtype=torch.float32,
-            device=k.device,
-        )
+        # Unused dummy state tensors never touch device memory.
+        dht = torch.empty((0, H, K, V), dtype=torch.float32, device=k.device)
     dq = torch.empty_like(v)
     dk = torch.empty_like(v)
     dv = torch.empty_like(v)
     dg = torch.empty_like(g)
     db = torch.empty_like(b)
-    dh0 = torch.empty_like(dht) if output_dh0 else None
+    if output_dh0:
+        dh0 = torch.empty_like(dht) if use_dht else torch.empty(
+            (real_batch_size, H, V, K) if state_v_first else (real_batch_size, H, K, V),
+            dtype=torch.float32,
+            device=k.device,
+        )
+    else:
+        dh0 = None
 
     tilelang_fused_chunk_gdr_bwd_kernel = tilelang_fused_chunk_gdr_bwd(
         H,
@@ -1073,7 +1173,6 @@ def fused_gdr_bwd(
         use_dht=use_dht,
         store_dh0=output_dh0,
         state_v_first=state_v_first,
-        # Enable AIU by default on the native 890P backend; apply per-config gating.
         enable_aiu=should_enable_aiu(tilelang_fused_chunk_gdr_bwd),
     )
     tilelang_fused_chunk_gdr_bwd_kernel(

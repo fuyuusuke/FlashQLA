@@ -70,17 +70,12 @@ def tilelang_prepare_h(
             if state_v_first
             else (batch_size, num_chunks, H, DK, DV)
         )
-    h0_shape = (
-        (batch_size, H, DV, DK)
-        if state_v_first
-        else (batch_size, H, DK, DV)
-    )
-    ht_shape = (
-        (batch_size, H, DV, DK)
-        if state_v_first
-        else (batch_size, H, DK, DV)
-    )
-    m_shape = (batch_size, H, DK, DK)
+    state_tail = (H, DV, DK) if state_v_first else (H, DK, DV)
+    # 0-row shapes for JIT parameters unused by this specialization
+    h0_shape = (0, *state_tail) if not use_initial_state else (batch_size, *state_tail)
+    ht_shape = (0, *state_tail) if not store_final_state else (batch_size, *state_tail)
+    m_shape = (0, H, DK, DK) if not store_final_state else (batch_size, H, DK, DK)
+    warm_shape = (0, H) if not is_cp else (batch_size, H)
 
     dtype = "float16" if qkva_dtype == torch.float16 else "bfloat16"
     emitter_params = dict(
@@ -156,7 +151,7 @@ def tilelang_prepare_h(
         h0: T.Tensor(h0_shape, dtype=h0_dtype),
         cu_seqlens: T.Tensor([batch_size + 1], dtype=seqlen_dtype),
         chunk_offsets: T.Tensor([batch_size + 1], dtype=seqlen_dtype),
-        num_warmup_chunks: T.Tensor([batch_size, H], dtype=seqlen_dtype),
+        num_warmup_chunks: T.Tensor(warm_shape, dtype=seqlen_dtype),
         h: T.Tensor(h_shape, dtype=h_dtype),
         ht: T.Tensor(ht_shape, dtype=ht_dtype),
         mt: T.Tensor(m_shape, dtype=ht_dtype),
@@ -304,7 +299,8 @@ def tilelang_prepare_h(
                 T.clear(h_fragment)
 
             # Initialize mt
-            if calc_mt:
+            # is_cp short-circuits at trace time to drop M code; bare calc_mt is a runtime var and stays.
+            if is_cp and calc_mt:
                 for j_k, j_v in T.Parallel(DK, DK // 2):
                     if j_k == j_v + DK // 2:
                         m_fragment_R[j_k, j_v] = 1
@@ -380,13 +376,13 @@ def tilelang_prepare_h(
 
                 T.ptx_wait_group(0)
 
-                # [CONSUMER_Y] Precompute g_last/g. g_shared is async now, so
-                # this must follow the wait; the thread that restores an invalid
-                # tail row is the same thread that consumes it here.
-                g_last_local_Y[0] = g[batch_idx, T.min(left + block_S - 1, seq_end_idx - 1), bh]
+                # Share the last valid gate after the async copy completes.
+                T.sync_threads()
+                last_row = T.max(0, T.min(block_S, seq_end_idx - left) - 1)
+                g_last_local_Y[0] = g_shared[roff + last_row]
                 for j_s in T.Parallel(block_S):
-                    if left + j_s >= seq_end_idx:
-                        g_shared[roff + j_s] = g[batch_idx, seq_end_idx - 1, bh]
+                    if j_s > last_row:
+                        g_shared[roff + j_s] = g_last_local_Y[0]
                     g_rev_exp_shared[j_s] = T.exp2(
                         (g_last_local_Y[0] - g_shared[roff + j_s])
                         * 1.442695
@@ -443,6 +439,13 @@ def tilelang_prepare_h(
 
                     T.ptx_commit_group()
 
+                # Save the pre-update state while the next chunk is in flight.
+                if store_h:
+                    if state_v_first:
+                        T.copy(h_shared, h[batch_idx, chunk_start_idx + i_s, bh, 0:DV, 0:DK])
+                    else:
+                        T.copy(h_shared, h[batch_idx, chunk_start_idx + i_s, bh, 0:DK, 0:DV])
+
                 # [CONSUMER_X] X = A^T @ K
                 T.clear(x_fragment)
                 for ki in T.serial(block_S // 16):
@@ -494,10 +497,9 @@ def tilelang_prepare_h(
                         emitter_s.ldmatrix_b(s_rhs_regs, y_shared, ki)
                         emitter_s.mma(s_lhs_regs, s_rhs_regs, h_fragment, ki)
 
-                T.sync_threads()
-
                 # [CONSUMER_X] mt computation
-                if calc_mt:
+                if is_cp and calc_mt:
+                    T.sync_threads()
                     g_prod_X[0] += g_shared[roff + block_S - 1]
                     # S4[M] M
                     T.copy(m_fragment_R, m_shared_R)
@@ -520,7 +522,7 @@ def tilelang_prepare_h(
                         emitter_m.mma(m_lhs_regs, m_rhs_regs, m_fragment_R, ki)
 
                 # [CONSUMER_Y] mt computation
-                if calc_mt:
+                if is_cp and calc_mt:
                     g_prod_Y[0] += g_shared[roff + block_S - 1]
                     # S4[M] M
                     T.copy(m_fragment_L, m_shared_L)
@@ -542,31 +544,6 @@ def tilelang_prepare_h(
                         emitter_m.ldmatrix_b(m_rhs_regs, z_shared_L, ki)
                         emitter_m.mma(m_lhs_regs, m_rhs_regs, m_fragment_L, ki)
 
-                # [PRODUCER] Store S
-                if store_h:
-                    if state_v_first:
-                        T.copy(
-                            h_shared,
-                            h[
-                                batch_idx,
-                                chunk_start_idx + i_s,
-                                bh,
-                                0:DV,
-                                0:DK,
-                            ],
-                        )
-                    else:
-                        T.copy(
-                            h_shared,
-                            h[
-                                batch_idx,
-                                chunk_start_idx + i_s,
-                                bh,
-                                0:DK,
-                                0:DV,
-                            ],
-                        )
-
                 T.sync_threads()
 
             # Store final S
@@ -576,21 +553,21 @@ def tilelang_prepare_h(
                 else:
                     T.copy(h_fragment, ht[bb, bh, 0:DK, 0:DV])
 
-            # Store mt
-            if calc_mt:
-                g_last_local_X[0] = T.exp2(g_prod_X[0] * 1.442695)
-                for j_k, j_v in T.Parallel(DK, DK // 2):
-                    m_fragment_R[j_k, j_v] *= g_last_local_X[0]
-                T.copy(m_fragment_R, mt[bb, bh, 0:DK, DK // 2 :])
-                g_last_local_Y[0] = T.exp2(g_prod_Y[0] * 1.442695)
-                for j_k, j_v in T.Parallel(DK, DK // 2):
-                    m_fragment_L[j_k, j_v] *= g_last_local_Y[0]
-                T.copy(m_fragment_L, mt[bb, bh, 0:DK, : DK // 2])
-            else:
-                T.clear(m_fragment_R)
-                T.copy(m_fragment_R, mt[bb, bh, 0:DK, DK // 2 :])
-                T.clear(m_fragment_L)
-                T.copy(m_fragment_L, mt[bb, bh, 0:DK, : DK // 2])
+                # The correction is returned only with the final state.
+                if is_cp and calc_mt:
+                    g_last_local_X[0] = T.exp2(g_prod_X[0] * 1.442695)
+                    for j_k, j_v in T.Parallel(DK, DK // 2):
+                        m_fragment_R[j_k, j_v] *= g_last_local_X[0]
+                    T.copy(m_fragment_R, mt[bb, bh, 0:DK, DK // 2 :])
+                    g_last_local_Y[0] = T.exp2(g_prod_Y[0] * 1.442695)
+                    for j_k, j_v in T.Parallel(DK, DK // 2):
+                        m_fragment_L[j_k, j_v] *= g_last_local_Y[0]
+                    T.copy(m_fragment_L, mt[bb, bh, 0:DK, : DK // 2])
+                else:
+                    T.clear(m_fragment_R)
+                    T.copy(m_fragment_R, mt[bb, bh, 0:DK, DK // 2 :])
+                    T.clear(m_fragment_L)
+                    T.copy(m_fragment_L, mt[bb, bh, 0:DK, : DK // 2])
 
     return tilelang_prepare_h_kernel.with_attr(
         "tilelang_pass_configs", {"tl.disable_aiu_lower": False}
@@ -636,23 +613,9 @@ def fused_gdr_h(
         chunk_offsets = chunk_offsets.to(cu_seqlens.dtype)
         num_chunks = num_chunks if output_h else 0
         is_varlen = True
-        if num_warmup_chunks is None:
-            num_warmup_chunks = torch.empty(
-                (real_batch_size, H), dtype=cu_seqlens.dtype, device=k.device
-            )
-            is_cp = False
-        else:
-            is_cp = True
+        is_cp = num_warmup_chunks is not None
 
     use_initial_state = initial_state is not None
-    if initial_state is None:
-        initial_state = torch.empty(
-            (real_batch_size, H, V, K)
-            if state_v_first
-            else (real_batch_size, H, K, V),
-            dtype=torch.float32,
-            device=k.device,
-        )
     h = torch.empty(
         (batch_size, num_chunks, H, V, K)
         if state_v_first
@@ -660,17 +623,21 @@ def fused_gdr_h(
         dtype=k.dtype,
         device=k.device,
     )
+    if num_warmup_chunks is None:
+        # Unused when is_cp is False.
+        num_warmup_chunks = torch.empty((0, H), dtype=cu_seqlens.dtype, device=k.device)
+    if initial_state is None:
+        initial_state = torch.empty(
+            (0, H, V, K) if state_v_first else (0, H, K, V),
+            dtype=torch.float32, device=k.device,
+        )
+    rows = real_batch_size if output_final_state else 0
     ht_dtype = torch.float32
     final_state = torch.empty(
-        (real_batch_size, H, V, K)
-        if state_v_first
-        else (real_batch_size, H, K, V),
-        dtype=ht_dtype,
-        device=k.device,
+        (rows, H, V, K) if state_v_first else (rows, H, K, V),
+        dtype=ht_dtype, device=k.device,
     )
-    final_correction = torch.empty(
-        (real_batch_size, H, K, K), dtype=ht_dtype, device=k.device
-    )
+    final_correction = torch.empty((rows, H, K, K), dtype=ht_dtype, device=k.device)
 
     tilelang_prepare_h_kernel = tilelang_prepare_h(
         H,
