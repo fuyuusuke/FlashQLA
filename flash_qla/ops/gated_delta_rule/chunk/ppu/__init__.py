@@ -6,6 +6,7 @@
 # Combined inter+intra CP is supported through aggregate_card_state.
 
 from .fused_fwd import fused_gdr_fwd, tilelang_fused_chunk_gdr_fwd
+from .fused_fwd_thread256 import tilelang_fused_chunk_gdr_fwd_thread256
 from .fused_bwd import fused_gdr_bwd, tilelang_fused_chunk_gdr_bwd
 from .prepare_h import fused_gdr_h, tilelang_prepare_h
 from .cp_bwd import fused_gdr_dh, tilelang_prepare_dh
@@ -37,6 +38,7 @@ def _resolve_ppu_target():
 _PPU_TARGET = _resolve_ppu_target()
 for _jit in (
     tilelang_fused_chunk_gdr_fwd,
+    tilelang_fused_chunk_gdr_fwd_thread256,
     tilelang_fused_chunk_gdr_bwd,
     tilelang_prepare_h,
     tilelang_prepare_dh,

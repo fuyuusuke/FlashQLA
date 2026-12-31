@@ -9,6 +9,7 @@ from tilelang.ppu.intrinsics.macro.mma_macro_generator import PPUTensorCoreIntri
 
 from flash_qla.utils.index import prepare_chunk_layout
 
+from .fused_fwd_thread256 import tilelang_fused_chunk_gdr_fwd_thread256
 from .utils import should_enable_aiu
 
 
@@ -757,7 +758,9 @@ def fused_gdr_fwd(
 
     block_DV = ppu_fwd_dv(H, real_batch_size, MULTI_PROCESSOR_COUNT, runs)
 
-    tilelang_fused_chunk_gdr_fwd_kernel = tilelang_fused_chunk_gdr_fwd(
+    fwd_factory = tilelang_fused_chunk_gdr_fwd_thread256 if block_DV == 128 else tilelang_fused_chunk_gdr_fwd
+
+    tilelang_fused_chunk_gdr_fwd_kernel = fwd_factory(
         H,
         Hg,
         K,
@@ -782,7 +785,7 @@ def fused_gdr_fwd(
         state_v_first=state_v_first,
         block_DV=block_DV,
         # Enable AIU by default on the native 890P backend; apply per-config gating.
-        enable_aiu=should_enable_aiu(tilelang_fused_chunk_gdr_fwd),
+        enable_aiu=should_enable_aiu(fwd_factory),
     )
     tilelang_fused_chunk_gdr_fwd_kernel(
         q,
